@@ -1,5 +1,4 @@
-"""Install the pinned Windows x64 runtime and local speech models."""
-import argparse
+"""Verify and provision speech dependencies for the current Windows user."""
 import hashlib
 import os
 from pathlib import Path
@@ -8,33 +7,47 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+
 
 ROOT = Path(__file__).resolve().parent
 INSTALLER = "Whisper_1.8.2_x64-setup.exe"
 INSTALLER_URL = "https://github.com/sypsyp97/light-whisper/releases/download/v1.8.2/" + INSTALLER
 INSTALLER_SHA = "4abfb7654e098ce37b6f10c3d18c80ed61da2848f997740ae08432d9c59bff97"
+ZIP_MSI = "7z2606-x64.msi"
+ZIP_URL = "https://github.com/ip7z/7zip/releases/download/26.06/" + ZIP_MSI
+ZIP_SHA = "6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f"
 GGUF_REPO = "davidxifeng/Confucius4-R2T2-gguf"
 GGUF_REV = "a8e6b385d7df7eae9519363e07034a209004797a"
 GGUF = "r2t2-q8_0.gguf"
 VOX_URL = "https://huggingface.co/arbazsiddiqui/voxlock/resolve/1df3074af3359070ec1c08d9627f3a28d711b9b9/onnx/v2/"
 SHERPA_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
-MODELS = ROOT / "models"
-HUB = MODELS / "r2t2-hub" / ("models--" + GGUF_REPO.replace("/", "--"))
-SPEAKER = MODELS / "target-speaker"
+HUB = Path("models/r2t2-hub") / ("models--" + GGUF_REPO.replace("/", "--"))
+SPEAKER = Path("models/target-speaker")
+ENGINE = Path("runtime/engine-runtime")
 DOWNLOADS = (
-    (f"https://huggingface.co/{GGUF_REPO}/resolve/{GGUF_REV}/{GGUF}",
+    ("听写模型", f"https://huggingface.co/{GGUF_REPO}/resolve/{GGUF_REV}/{GGUF}",
      HUB / "snapshots" / GGUF_REV / GGUF,
      "19f5ccd624484bcb5d44301437de41560b0ecc40c430e8850dfeefefbe82ccf5"),
-    (VOX_URL + "enroll.onnx", SPEAKER / "voxlock-v2" / "enroll.onnx",
+    ("VoxLock 录入模型", VOX_URL + "enroll.onnx", SPEAKER / "voxlock-v2" / "enroll.onnx",
      "81f305c9b7a32f13d1401f53bb4c6301826a607c9e807e60912f36ef1b9fae29"),
-    (VOX_URL + "chunk_int8.onnx", SPEAKER / "voxlock-v2" / "chunk_int8.onnx",
+    ("VoxLock 人声分离", VOX_URL + "chunk_int8.onnx", SPEAKER / "voxlock-v2" / "chunk_int8.onnx",
      "c50ffdc8d723fd4f91cb08889f3d0143491f95967b705f35c444a0b4afe88172"),
-    (SHERPA_URL + "speaker-recongition-models/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
+    ("ERes2NetV2 声纹模型", SHERPA_URL + "speaker-recongition-models/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
      SPEAKER / "eres2netv2.onnx", "eda0bf86422a9725a3523d5a1d3d75dedf340664e0ba65cfc1c7b2a78b6cf0b5"),
-    (SHERPA_URL + "asr-models/silero_vad.onnx", SPEAKER / "silero_vad.onnx",
+    ("Silero 语音检测", SHERPA_URL + "asr-models/silero_vad.onnx", SPEAKER / "silero_vad.onnx",
      "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"),
 )
+
+
+class Cancelled(Exception):
+    pass
+
+
+def check_cancel(cancel):
+    if cancel.is_set():
+        raise Cancelled()
 
 
 def sha256(path):
@@ -42,72 +55,131 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def download(url, path, digest):
+def download(url, path, digest, label, progress, cancel):
+    check_cancel(cancel)
     if path.is_file() and sha256(path) == digest:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Downloading {path.name} ...", flush=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False) as file:
-        pending = Path(file.name)
-    try:
-        with urlopen(Request(url, headers={"User-Agent": "LingYan setup"}), timeout=60) as response:
-            with pending.open("wb") as file:
-                shutil.copyfileobj(response, file, length=1024 * 1024)
-        if sha256(pending) != digest:
-            raise ValueError(f"SHA-256 mismatch: {path.name}")
+    pending = path.with_name(path.name + ".part")
+    offset = pending.stat().st_size if pending.exists() else 0
+    if offset and sha256(pending) == digest:
         pending.replace(path)
-    finally:
-        pending.unlink(missing_ok=True)
+        return
+    headers = {"User-Agent": "LingYan setup", "Accept-Encoding": "identity"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    progress("正在连接 " + label, 0, 0)
+    try:
+        response = urlopen(Request(url, headers=headers), timeout=15)
+    except HTTPError as error:
+        if error.code != 416 or not offset:
+            raise
+        error.close()
+        offset = 0
+        headers.pop("Range")
+        response = urlopen(Request(url, headers=headers), timeout=15)
+    with response:
+        if response.status == 200:
+            offset = 0
+        elif not response.headers.get("Content-Range", "").startswith(f"bytes {offset}-"):
+            raise OSError("服务器返回了不匹配的续传位置。")
+        length = int(response.headers.get("Content-Length", 0))
+        total = offset + length if length else 0
+        with pending.open("ab" if offset else "wb") as file:
+            while chunk := response.read(256 * 1024):
+                check_cancel(cancel)
+                file.write(chunk)
+                offset += len(chunk)
+                progress(label, offset, total)
+        if total and offset != total:
+            raise OSError("下载未完成。重试时将从已保存的位置继续。")
+    check_cancel(cancel)
+    progress("正在校验 " + label, 0, 0)
+    if sha256(pending) != digest:
+        pending.unlink()
+        raise ValueError(f"{path.name} 的 SHA-256 校验失败。")
+    pending.replace(path)
 
 
-def install_engine(installer, seven_zip):
-    runtime = ROOT / "runtime"
-    destination = runtime / "engine-runtime"
+def run(command, cancel, log):
+    check_cancel(cancel)
+    with log.open("ab") as output:
+        with subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
+                              creationflags=subprocess.CREATE_NO_WINDOW) as process:
+            while process.poll() is None:
+                if cancel.wait(.2):
+                    process.terminate()
+                    raise Cancelled()
+            if process.returncode:
+                raise RuntimeError(f"依赖安装程序返回错误 {process.returncode}。")
+
+
+def package_path(data):
+    requirements = ROOT / "requirements.txt"
+    return data / "packages" / sha256(requirements)[:16]
+
+
+def install_packages(data, progress, cancel, log):
+    packages = package_path(data)
+    if (packages / ".ready").is_file():
+        return
+    progress("正在下载和安装 Python 组件", 0, 0)
+    packages.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=packages.parent) as staging:
+        folder = Path(staging) / "installed"
+        run([sys.executable, "-I", "-m", "pip", "install", "--disable-pip-version-check",
+             "--only-binary=:all:", "--target", str(folder), "-r", str(ROOT / "requirements.txt")], cancel, log)
+        (folder / ".ready").touch()
+        folder.rename(packages)
+
+
+def install_engine(data, progress, cancel, log):
+    destination = data / ENGINE
     if (destination / "engine.exe").is_file():
         return
-    seven_zip = seven_zip or shutil.which("7z") or Path(os.environ.get("ProgramFiles", "")) / "7-Zip" / "7z.exe"
-    if not Path(seven_zip).is_file():
-        raise FileNotFoundError("Install 7-Zip x64 first, or pass --seven-zip PATH.")
-    if installer is None:
-        installer = ROOT / "cache" / "downloads" / INSTALLER
-        download(INSTALLER_URL, installer, INSTALLER_SHA)
-    elif sha256(installer) != INSTALLER_SHA:
-        raise ValueError(f"Use the official Light-Whisper v1.8.2 Windows x64 installer: {INSTALLER}")
-    runtime.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=runtime) as temporary:
-        folder = Path(temporary)
-        subprocess.run([str(seven_zip), "x", str(installer.resolve()), f"-o{folder}", "-ir!engine.tar.xz", "-y"],
-                       check=True)
+    downloads = data / "cache" / "downloads"
+    installer = downloads / INSTALLER
+    msi = downloads / ZIP_MSI
+    download(INSTALLER_URL, installer, INSTALLER_SHA, "Light-Whisper 引擎", progress, cancel)
+    download(ZIP_URL, msi, ZIP_SHA, "7-Zip 解包工具", progress, cancel)
+    progress("正在解包语音引擎", 0, 0)
+    destination.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
+        folder = Path(staging)
+        unpacker = folder / "7zip"
+        msiexec = Path(os.environ["SystemRoot"]) / "System32" / "msiexec.exe"
+        run(f'"{msiexec}" /a "{msi}" /qn TARGETDIR="{unpacker}"', cancel, log)
+        seven_zip, = unpacker.rglob("7z.exe")
+        run([str(seven_zip), "x", str(installer), f"-o{folder}", "-ir!engine.tar.xz", "-y"], cancel, log)
         archive, = folder.rglob("engine.tar.xz")
-        unpacked = folder / "unpacked"
-        with tarfile.open(archive, "r:xz") as engine:
-            engine.extractall(unpacked, filter="data")
-        binary, = unpacked.rglob("engine.exe")
-        if destination.exists():
-            raise FileExistsError(f"Remove or rename incomplete runtime first: {destination}")
-        binary.parent.rename(destination)
+        engine = folder / "engine"
+        with tarfile.open(archive, "r:xz") as source:
+            for member in source:
+                check_cancel(cancel)
+                source.extract(member, engine, filter="data")
+        if not (engine / "engine.exe").is_file():
+            raise OSError("官方引擎安装包缺少 engine.exe。")
+        engine.rename(destination)
+    installer.unlink(missing_ok=True)
+    msi.unlink(missing_ok=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--installer", type=Path, help="Use an already downloaded official installer")
-    parser.add_argument("--seven-zip", type=Path, help="Path to 7z.exe")
-    args = parser.parse_args()
-    if sys.platform != "win32" or sys.version_info[:2] != (3, 13) or sys.maxsize <= 2**32:
-        parser.error("Use Python 3.13 x64 on Windows.")
-    if sys.prefix == sys.base_prefix:
-        parser.error("Run Setup.cmd to install into the local virtual environment.")
-    subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")], check=True)
-    install_engine(args.installer, args.seven_zip)
-    for url, path, digest in DOWNLOADS:
-        download(url, path, digest)
-    refs = HUB / "refs"
+def ready(data):
+    return ((data / ".speech-ready").is_file() and (package_path(data) / ".ready").is_file()
+            and (data / ENGINE / "engine.exe").is_file() and (data / HUB / "refs" / "main").is_file()
+            and all((data / path).is_file() for _, _, path, _ in DOWNLOADS))
+
+
+def provision(data, progress, cancel):
+    data.mkdir(parents=True, exist_ok=True)
+    logs = data / "logs"
+    logs.mkdir(exist_ok=True)
+    log = logs / "setup.log"
+    install_packages(data, progress, cancel, log)
+    install_engine(data, progress, cancel, log)
+    for label, url, path, digest in DOWNLOADS:
+        download(url, data / path, digest, label, progress, cancel)
+    refs = data / HUB / "refs"
     refs.mkdir(exist_ok=True)
     (refs / "main").write_text(GGUF_REV, encoding="ascii")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
-        sys.exit(f"Setup failed: {error}")
+    (data / ".speech-ready").touch()

@@ -12,7 +12,7 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
-from recognition import HERE, LOGS, SPEAKER_MODELS, Recognizer, device_spec
+from recognition import DATA, HERE, LOGS, SPEAKER_MODELS, Recognizer, device_spec
 from caption import DictationPreview, target_layout
 from settings import Settings
 from ui_theme import ACCENT, ACCENT_PRESSED, BORDER, BRAND, FONT, INK, MUTED, PAGE, SURFACE, configure_theme
@@ -24,8 +24,8 @@ from windows_typing import current_typing_target, type_text
 
 
 logger = logging.getLogger(__name__)
-SETTINGS_FILE = HERE / "settings.json"
-VOICEPRINTS_FILE = HERE / "voiceprints.db"
+SETTINGS_FILE = DATA / "settings.json"
+VOICEPRINTS_FILE = DATA / "voiceprints.db"
 TITLE = "灵言"
 POSITIONS = {"bottom": "屏幕底部", "top": "屏幕顶部"}
 REASONS = {

@@ -9,18 +9,19 @@ from threading import Thread
 import time
 
 HERE = Path(__file__).resolve().parents[1]
+DATA = Path(os.environ.get("LINGYAN_DATA", HERE))
 sys.dont_write_bytecode = True
 
-CACHE = HERE / "cache"
-LOGS = HERE / "logs"
-RUNTIME = HERE / "runtime" / "engine-runtime"
-SPEAKER_MODELS = HERE / "models" / "target-speaker"
+CACHE = DATA / "cache"
+LOGS = DATA / "logs"
+RUNTIME = DATA / "runtime" / "engine-runtime"
+SPEAKER_MODELS = DATA / "models" / "target-speaker"
 
 
 def setup_paths():
     locations = {
         "TMP": CACHE / "tmp", "TEMP": CACHE / "tmp",
-        "HF_HOME": CACHE / "hf", "HF_HUB_CACHE": HERE / "models" / "r2t2-hub",
+        "HF_HOME": CACHE / "hf", "HF_HUB_CACHE": DATA / "models" / "r2t2-hub",
         "TORCH_HOME": CACHE / "torch", "XDG_CACHE_HOME": CACHE,
         "LIGHT_WHISPER_DATA_DIR": CACHE / "engine",
     }
