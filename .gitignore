@@ -1,0 +1,14 @@
+/.venv/
+/cache/
+/logs/
+/models/
+/runtime/
+/settings.json
+/voiceprints.db*
+/dist/
+__pycache__/
+*.pyc
+*.wav
+*.npy
+*.lnk
+*.part
