@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -66,33 +67,42 @@ def download(url, path, digest, label, progress, cancel):
         pending.replace(path)
         return
     headers = {"User-Agent": "LingYan setup", "Accept-Encoding": "identity"}
-    if offset:
-        headers["Range"] = f"bytes={offset}-"
     progress("正在连接 " + label, 0, 0)
-    try:
-        response = urlopen(Request(url, headers=headers), timeout=15)
-    except HTTPError as error:
-        if error.code != 416 or not offset:
-            raise
-        error.close()
-        offset = 0
-        headers.pop("Range")
-        response = urlopen(Request(url, headers=headers), timeout=15)
-    with response:
-        if response.status == 200:
+    while True:
+        check_cancel(cancel)
+        end = offset + 16 * 1024 * 1024 - 1
+        headers["Range"] = f"bytes={offset}-{end}"
+        try:
+            response = urlopen(Request(url, headers=headers), timeout=20)
+        except HTTPError as error:
+            if error.code != 416 or not offset:
+                raise
+            error.close()
+            pending.unlink()
             offset = 0
-        elif not response.headers.get("Content-Range", "").startswith(f"bytes {offset}-"):
-            raise OSError("服务器返回了不匹配的续传位置。")
-        length = int(response.headers.get("Content-Length", 0))
-        total = offset + length if length else 0
-        with pending.open("ab" if offset else "wb") as file:
-            while chunk := response.read(256 * 1024):
-                check_cancel(cancel)
-                file.write(chunk)
-                offset += len(chunk)
-                progress(label, offset, total)
-        if total and offset != total:
-            raise OSError("下载未完成。重试时将从已保存的位置继续。")
+            continue
+        with response:
+            if response.status == 206:
+                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+                if not match:
+                    raise OSError("服务器没有返回有效的下载范围。")
+                start, stop, total = map(int, match.groups())
+                if start != offset or not start <= stop <= end or stop >= total:
+                    raise OSError("服务器返回了不匹配的续传位置。")
+                expected = stop + 1
+            else:
+                offset = 0
+                expected = total = int(response.headers.get("Content-Length", 0))
+            with pending.open("ab" if offset else "wb") as file:
+                while chunk := response.read1(256 * 1024):
+                    check_cancel(cancel)
+                    file.write(chunk)
+                    offset += len(chunk)
+                    progress(label, offset, total)
+            if expected and offset != expected:
+                raise OSError("下载未完成。重试时将从已保存的位置继续。")
+            if not total or offset == total:
+                break
     check_cancel(cancel)
     progress("正在校验 " + label, 0, 0)
     if sha256(pending) != digest:
