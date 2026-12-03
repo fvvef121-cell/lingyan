@@ -1,7 +1,7 @@
 ﻿param(
     [Parameter(Mandatory)][string]$PythonHome,
     [Parameter(Mandatory)][string]$MakeNsis,
-    [string]$Version = '0.1.0-alpha.2',
+    [string]$Version = '0.2.0-alpha.1',
     [string]$Output = (Join-Path $PSScriptRoot '..\dist\LingYan-Setup-Windows-x64.exe')
 )
 $ErrorActionPreference = 'Stop'
@@ -32,8 +32,8 @@ try {
     foreach ($name in @('bootstrap.py','setup_lingyan.py','requirements.txt','NOTICE.md')) {
         Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $stage
     }
-    Get-ChildItem -LiteralPath "$repo\app" -File -Filter '*.py' | Copy-Item -Destination "$stage\app"
-    foreach ($name in @('lingyan.ico','听写声波.mp4')) {
+    Get-ChildItem -LiteralPath "$repo\app" -File | Where-Object Extension -in '.py','.ps1','.json' | Copy-Item -Destination "$stage\app"
+    foreach ($name in @('lingyan.ico','听写声波.mp4','qwen3-4b.manifest.json')) {
         Copy-Item -LiteralPath "$repo\assets\$name" -Destination "$stage\assets"
     }
 

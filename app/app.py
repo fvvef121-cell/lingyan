@@ -1,25 +1,32 @@
 """Windows settings and capture window for the independent assistant."""
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes as ct
 from dataclasses import asdict
+import json
 import logging
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event
 import time
 import tkinter as tk
-from tkinter import colorchooser, filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
+import winsound
 
 from PIL import Image, ImageTk
 
 from recognition import DATA, HERE, LOGS, SPEAKER_MODELS, Recognizer, device_spec
 from caption import DictationPreview, target_layout
+from command_runtime import CommandRuntime
+from resident import RemoteControl, event, instance_name, signal
 from settings import Settings
 from ui_theme import ACCENT, ACCENT_PRESSED, BORDER, BRAND, FONT, INK, MUTED, PAGE, SURFACE, configure_theme
 from voice_ribbon import VoiceRibbon
 from voiceprint_dialog import DATA_ERRORS, VoiceprintDialog
 from voiceprints import SELF_ID, VoiceprintStore
-from windows_hotkeys import kernel, user
+from windows_actions import execute_prepared_commands
+from windows_hotkeys import stop_requested, user
 from windows_typing import current_typing_target, type_text
 
 
@@ -27,6 +34,7 @@ logger = logging.getLogger(__name__)
 SETTINGS_FILE = DATA / "settings.json"
 VOICEPRINTS_FILE = DATA / "voiceprints.db"
 TITLE = "灵言"
+ICON = HERE / "assets" / ("灵言-新版.ico" if (HERE / "assets" / "灵言-新版.ico").is_file() else "lingyan.ico")
 POSITIONS = {"bottom": "屏幕底部", "top": "屏幕顶部"}
 REASONS = {
     "limit": "达到录音上限", "owner_silence": "所选人无声", "no_owner": "等待所选人开口超时",
@@ -40,8 +48,22 @@ user.GetAncestor.restype = ct.c_void_p
 
 
 class AssistantWindow:
-    def __init__(self, root, settings_file=SETTINGS_FILE, voiceprints=None):
+    def __init__(self, root, settings_file=SETTINGS_FILE, voiceprints=None, *, integration=None, events=None):
         self.root = root
+        self.events = events
+        self.remote = None
+        self.commands = None
+        self.remote_window = None
+        self.finishing = False
+        if events is not None:
+            local = integration or {}
+            legacy = Path(local["legacy_root"]) if local else None
+            self.commands = CommandRuntime(
+                Path(local["ollama"]) if local else DATA / "runtime" / "ollama" / "ollama.exe",
+                legacy / "models" / "ollama" if legacy else DATA / "models" / "ollama", LOGS,
+                legacy / "软件黑名单.json" if legacy else None,
+            )
+            self.remote = RemoteControl(self, legacy)
         self.settings_file = settings_file
         self.voiceprints = voiceprints if voiceprints is not None else VoiceprintStore(VOICEPRINTS_FILE, SPEAKER_MODELS)
         self.profiles, self.active_id = self.voiceprints.snapshot()
@@ -76,7 +98,11 @@ class AssistantWindow:
         self.last_result = None
         self.build()
         self.set_busy(True)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.protocol("WM_DELETE_WINDOW", self.root.withdraw if self.remote else self.close)
+        if self.remote:
+            self.remote.start()
+            self.commands.catalog.start()
+            self.background_status.set(self.remote.note)
         self.root.report_callback_exception = self.callback_error
         use_voiceprint = self.config.voiceprint and self.active_id is not None
         self.future = self.executor.submit(self.prepare, use_voiceprint)
@@ -89,13 +115,13 @@ class AssistantWindow:
     def build(self):
         root = self.root
         root.title(TITLE)
-        root.iconbitmap(default=str(HERE / "assets" / "lingyan.ico"))
+        root.iconbitmap(default=str(ICON))
         self.scale = (user.GetDpiForSystem() or 96) / 96
         configure_theme(root, self.px)
         px = self.px
         root.minsize(px(644), px(472))
         root.geometry(f"{px(828)}x{px(536)}")
-        self.active_page = tk.StringVar(value="听写")
+        self.active_page = tk.StringVar(value="设置")
         self.build_header()
         self.build_footer()
         workspace = ttk.Frame(root, padding=(px(24), 0, px(24), 0), style="Page.TFrame")
@@ -126,13 +152,13 @@ class AssistantWindow:
             field.trace_add("write", self.edited)
 
     def switch_page(self, *_):
-        active, hidden = ((self.dictation_page, self.settings_page) if self.active_page.get() == "听写"
+        active, hidden = ((self.dictation_page, self.settings_page) if self.active_page.get() == "录音测试"
                           else (self.settings_page, self.dictation_page))
         hidden.grid_remove()
         active.grid()
 
     def cycle_page(self, _event):
-        name = "设置" if self.active_page.get() == "听写" else "听写"
+        name = "设置" if self.active_page.get() == "录音测试" else "录音测试"
         self.active_page.set(name)
         self.nav_buttons[name].focus_set()
         return "break"
@@ -141,16 +167,16 @@ class AssistantWindow:
         px = self.px
         header = ttk.Frame(self.root, style="Page.TFrame", padding=(px(24), px(12)))
         header.pack(fill="x")
-        with Image.open(HERE / "assets" / "lingyan.ico") as art:
+        with Image.open(ICON) as art:
             avatar = art.convert("RGBA").resize((px(44), px(44)), Image.Resampling.LANCZOS)
         self.header_icon = ImageTk.PhotoImage(avatar, master=self.root)
         ttk.Label(header, image=self.header_icon, background=PAGE).pack(side="left")
         ttk.Label(header, text=TITLE, style="TopTitle.TLabel").pack(side="left", padx=(px(8), px(12)))
-        ttk.Label(header, text="本地语音助手", style="Small.TLabel").pack(side="left")
+        ttk.Label(header, text="语音助手设置", style="Small.TLabel").pack(side="left")
         nav = ttk.Frame(header, style="Page.TFrame")
         nav.pack(side="right")
         self.nav_buttons = {}
-        for name in ("听写", "设置"):
+        for name in ("设置", "录音测试"):
             button = ttk.Radiobutton(nav, text=name, value=name, variable=self.active_page,
                                      style="Nav.TRadiobutton")
             button.pack(side="left", padx=px(2))
@@ -270,6 +296,9 @@ class AssistantWindow:
 
     def build_settings(self, page):
         px = self.px
+        self.background_status = tk.StringVar(value="使用此处的设置调整语音助手。")
+        ttk.Label(page, textvariable=self.background_status, style="PageHint.TLabel").pack(
+            anchor="w", pady=(0, px(12)))
         options = ttk.Frame(page, style="Page.TFrame")
         ttk.Label(page, text="偏好设置", style="TopTitle.TLabel").pack(anchor="w", pady=(0, px(12)))
         options.pack(fill="x", pady=(0, px(16)))
@@ -302,6 +331,9 @@ class AssistantWindow:
         self.save_button = ttk.Button(actions, text="保存设置", style="Save.TButton", command=self.save)
         self.save_button.pack(side="left")
         ttk.Button(actions, text="恢复默认值", style="Reset.TButton", command=self.reset).pack(side="left", padx=(px(8), 0))
+        if self.remote:
+            self.exit_button = ttk.Button(actions, text="退出后台助手", command=self.close)
+            self.exit_button.pack(side="right")
         self.settings_status = tk.StringVar(value=self.settings_error)
         self.settings_feedback = ttk.Label(page, textvariable=self.settings_status, style="PageHint.TLabel",
                                            wraplength=px(520), justify="left")
@@ -355,7 +387,7 @@ class AssistantWindow:
         except ValueError as error:
             self.settings_notice(str(error), error=True)
             return
-        self.settings_notice("设置已修改，保存后用于下次录音或回放。" if draft != self.config else "")
+        self.settings_notice("设置已修改，保存后供下一次听写或语音指令使用。" if draft != self.config else "")
 
     def pick_color(self):
         try:
@@ -375,7 +407,7 @@ class AssistantWindow:
             return
         self.config = config
         self.update_profile_status()
-        self.settings_notice("已保存。下次录音或回放生效。")
+        self.settings_notice("已保存。下次听写或语音指令生效。")
 
     def reset(self):
         self.set_fields(Settings())
@@ -408,7 +440,7 @@ class AssistantWindow:
         if self.caption_until is not None and now >= self.caption_until:
             self.clear_caption()
             return
-        if self.typing_target is not None and user.GetForegroundWindow() != self.caption_target:
+        if (self.typing_target is not None or self.remote_window) and user.GetForegroundWindow() != self.caption_target:
             if self.overlay is not None:
                 self.overlay.hide()
             return
@@ -546,18 +578,56 @@ class AssistantWindow:
         if path:
             self.begin(path=path)
 
-    def begin(self, path=None, target=None):
+    def available_for_remote(self):
+        return (not self.closing and not self.finishing and self.future is None
+                and self.arming is None and self.voiceprint_dialog is None)
+
+    def remote_notice(self, window, message):
+        self.status.set(message)
+        if window:
+            self.show_caption(window, self.config, message, 3)
+
+    def remote_capture(self, foreground, *, dictation, path=None):
+        if not self.available_for_remote():
+            return
+        target = None
+        if dictation:
+            try:
+                target = current_typing_target()
+                if target.window != foreground:
+                    raise RuntimeError("目标窗口已切换。")
+            except RuntimeError as error:
+                self.remote_notice(foreground, str(error))
+                return
+        self.begin(path=path, target=target, remote_window=foreground)
+
+    def capture_command(self, config, sample, path):
+        result = self.recognizer.run(config, sample=sample, path=path, device_choice="G10S",
+                                     stop=self.stop, cancel=self.cancel, publish=self.publish)
+        if result["final"] and not self.cancel.is_set():
+            self.publish("command", "正在用 Qwen3 解析指令…")
+            # Speech recognition and command parsing can share a small GPU sequentially.
+            self.recognizer.engine.close()
+            try:
+                result["actions"] = self.commands.plan(result["final"], self.cancel)
+            finally:
+                self.commands.close()
+        return result
+
+    def begin(self, path=None, target=None, remote_window=None):
+        self.remote_window = remote_window
+        command = remote_window is not None and target is None
         sample = None
         if self.config.voiceprint:
             if self.active_id is None:
                 self.set_busy(False)
-                self.status.set("请先选择或录入一个声纹，或关闭声纹分析并保存。")
+                self.remote_notice(remote_window, "请在灵言设置中录入并选择声纹，或关闭声纹分析。")
                 return
             try:
                 sample = self.voiceprints.load(self.active_id)
             except DATA_ERRORS as error:
                 self.set_busy(False)
-                self.status.set(str(error))
+                self.remote_notice(remote_window, str(error))
                 return
         self.release_at = None
         self.clear_caption()
@@ -565,7 +635,7 @@ class AssistantWindow:
         self.cancel.clear()
         self.last_result = None
         self.typing_target = target
-        self.capture_window = target.window if target else self.own_window()
+        self.capture_window = remote_window or (target.window if target else self.own_window())
         self.set_result("", final=False)
         self.result_title.set("实时转写")
         self.stop_button.configure(text="停止并定稿")
@@ -573,8 +643,14 @@ class AssistantWindow:
         self.status.set("正在准备 WAV 回放…" if path else "正在开启麦克风…")
         self.show_caption(self.capture_window, self.config, self.status.get())
         self.job = "capture"
-        choice = self.input_device.get()
-        logger.info("开始%s，设置 %s", " WAV 回放" if path else "录音", asdict(self.config))
+        choice = "G10S" if remote_window else self.input_device.get()
+        mode = "语音指令" if command else "G10S 听写" if remote_window else "录音测试"
+        logger.info("开始%s，设置 %s", mode, asdict(self.config))
+        if remote_window and self.remote:
+            self.remote.set_busy(True)
+        if command:
+            self.future = self.executor.submit(self.capture_command, self.config, sample, path)
+            return
         self.future = self.executor.submit(
             self.recognizer.run, self.config, sample=sample, path=path, device_choice=choice,
             stop=self.stop, cancel=self.cancel, publish=self.publish,
@@ -621,7 +697,16 @@ class AssistantWindow:
         elif kind == "input_rms":
             if not self.stop.is_set():
                 self.ribbon.measure(value)
+        elif kind == "command":
+            self.status.set(value)
+            self.caption_text = value
         elif kind == "started":
+            if self.remote_window and self.remote:
+                self.remote.set_listening(True)
+                try:
+                    winsound.PlaySound("SystemAsterisk", winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+                except RuntimeError:
+                    pass
             if not self.stop.is_set():
                 self.ribbon.listening = True
             if value == "正在按原速回放":
@@ -633,6 +718,8 @@ class AssistantWindow:
                 if self.input_device.get() == "G10S":
                     self.device_status.set("G10S 已就绪")
         elif kind == "stopped":
+            if self.remote_window and self.remote:
+                self.remote.set_listening(False)
             self.ribbon.rest()
             self.status.set(REASONS[value] + "，正在定稿…")
             if self.caption_text in ("请说话…", "正在按原速回放…"):
@@ -656,6 +743,15 @@ class AssistantWindow:
         logger.info("结束条件=%s，音频=%.3fs，最后活动=%s，声纹分析=%s，字幕更新=%s，定稿=%d字",
                     reason, result["input_s"], result["activity_at_stop_s"], result["voiceprint"],
                     result["preview_updates_before_stop"], len(text))
+        if "actions" in result:
+            feedback = list(execute_prepared_commands(result["actions"], self.commands.catalog,
+                                                      confirm_close=self.confirm_close))
+            note = " ".join(feedback)
+            logger.info("语音指令结果：%s", note)
+            self.status.set(note)
+            self.caption_text = note
+            self.caption_until = time.monotonic() + 3
+            return
         note = "未识别到所选声纹的语音" if result["voiceprint"] else "未识别到语音"
         if text:
             note = "定稿已保存在本窗口"
@@ -670,7 +766,32 @@ class AssistantWindow:
         self.caption_text = text or note
         self.caption_until = time.monotonic() + 2.5
 
+    def confirm_close(self, candidates):
+        options = "\n".join(
+            f"{index}. {window.title or '记事本'}" for index, window in enumerate(candidates, 1)
+        )
+        # A foreground confirmation is intentional even if the settings panel is hidden.
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        try:
+            top.attributes("-topmost", True)
+            selected = simpledialog.askinteger("关闭记事本前确认", "输入要关闭的窗口序号：\n" + options,
+                                               parent=top, minvalue=1, maxvalue=len(candidates))
+        finally:
+            top.destroy()
+        return candidates[selected - 1] if selected is not None and not self.closing else None
+
     def poll(self):
+        if self.events is not None:
+            show, stop = self.events
+            if stop_requested(stop):
+                self.close()
+            if stop_requested(show) and not self.closing:
+                self.root.deiconify()
+                self.root.lift()
+                self.root.focus_force()
+            if self.remote and not self.closing:
+                self.remote.poll()
         # Drain all final producer events before handing the controls back to the user.
         finished = self.future is not None and self.future.done()
         while True:
@@ -682,6 +803,7 @@ class AssistantWindow:
                 self.message(kind, value)
         if finished:
             future, self.future = self.future, None
+            self.finishing = True
             try:
                 result = future.result()
                 if not self.closing:
@@ -703,14 +825,21 @@ class AssistantWindow:
                     else:
                         if self.job == "prepare":
                             self.model.set("模型加载失败 · 可通过录音或回放重试")
-                        self.status.set(str(error))
-                        self.clear_caption()
+                        if self.job == "capture" and self.remote_window:
+                            self.remote_notice(self.remote_window, str(error))
+                        else:
+                            self.status.set(str(error))
+                            self.clear_caption()
                         if self.job == "capture":
                             self.result_title.set("转写定稿")
                             self.set_result("")
             finally:
+                self.finishing = False
                 if self.job == "capture":
                     self.ribbon.rest()
+                    if self.remote_window and self.remote:
+                        self.remote.set_listening(False)
+                        self.remote.set_busy(False)
                 if not self.closing and self.job != "idle_release" and self.recognizer.engine.process is not None:
                     self.release_at = time.monotonic() + IDLE_RELEASE_SECONDS
                 self.set_busy(self.closing)
@@ -718,10 +847,15 @@ class AssistantWindow:
             self.executor.shutdown(wait=True)
             try:
                 self.recognizer.close()
+                if self.commands:
+                    self.commands.close()
             finally:
+                if self.remote:
+                    self.remote.close()
                 self.root.destroy()
             return
-        if (self.future is None and self.arming is None and self.release_at is not None
+        if (self.future is None and self.arming is None and (not self.remote or self.remote.pending is None)
+                and self.release_at is not None
                 and time.monotonic() >= self.release_at):
             self.release_at = None
             self.job = "idle_release"
@@ -745,32 +879,40 @@ class AssistantWindow:
         logger.error("界面回调失败。", exc_info=(kind, error, trace))
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--background", action="store_true")
+    mode.add_argument("--stop", action="store_true")
+    args = parser.parse_args(argv)
+    name = instance_name(DATA)
+    if args.stop:
+        signal(name, "-Stop", wait=True)
+        return
     handler = RotatingFileHandler(LOGS / "assistant.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
     logging.basicConfig(level=logging.INFO, handlers=[handler],
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
     user.SetProcessDpiAwarenessContext(ct.c_void_p(-4))
-    root = tk.Tk()
-    ct.set_last_error(0)
-    mutex = kernel.CreateEventW(None, True, False, "Local\\LingYanPublicVoiceAssistant")
-    duplicate = ct.get_last_error() == 183
-    try:
-        if not mutex or duplicate:
-            root.withdraw()
-            messagebox.showinfo(TITLE, "灵言已经打开。" if duplicate else "无法启动灵言。", parent=root)
-            root.destroy()
+    with event(name+"-Show", manual=False) as (show, _), event(name+"-Stop") as (stop, _), event(name) as (_, used):
+        if used:
+            if not args.background:
+                signal(name, "-Show")
             return
+        root = tk.Tk()
+        root.withdraw()
         try:
-            AssistantWindow(root)
+            integration = DATA / "local-integration.json"
+            local = json.loads(integration.read_text(encoding="utf-8-sig")) if integration.is_file() else None
+            AssistantWindow(root, integration=local, events=(show, stop))
         except DATA_ERRORS as error:
-            logger.exception("无法打开声纹资料。")
-            messagebox.showerror(TITLE, f"无法打开声纹资料。{error}", parent=root)
+            logger.exception("无法启动灵言。")
+            if not args.background:
+                messagebox.showerror(TITLE, str(error), parent=root)
             root.destroy()
             return
+        if not args.background:
+            root.deiconify()
         root.mainloop()
-    finally:
-        if mutex:
-            kernel.CloseHandle(mutex)
 
 
 if __name__ == "__main__":

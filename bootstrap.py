@@ -26,7 +26,7 @@ def prepare(data):
     panel.columnconfigure((0, 1), weight=1)
     ttk.Label(panel, text="准备本地听写", font=("Microsoft YaHei UI", 14, "bold")).grid(
         row=0, columnspan=2, sticky="w")
-    ttk.Label(panel, text="首次需要联网下载约 3.3 GB。完成后可离线听写。",
+    ttk.Label(panel, text="首次需要联网下载约 7.5 GB。完成后可离线听写。",
               wraplength=410).grid(row=1, columnspan=2, sticky="w", pady=(6, 14))
     label = tk.StringVar()
     ttk.Label(panel, textvariable=label, width=56, wraplength=410).grid(row=2, columnspan=2, sticky="ew")
@@ -118,7 +118,14 @@ def main():
     user = ct.WinDLL("user32")
     user.SetProcessDpiAwarenessContext.argtypes = (wt.HANDLE,)
     user.SetProcessDpiAwarenessContext(ct.c_void_p(-4))
+    if "--stop" in sys.argv:
+        sys.path.insert(0, str(ROOT / "app"))
+        from resident import instance_name, signal
+        signal(instance_name(data), "-Stop", wait=True)
+        return
     if not ready(data):
+        if "--background" in sys.argv:
+            return
         kernel = ct.WinDLL("kernel32", use_last_error=True)
         kernel.CreateEventW.argtypes = (wt.LPVOID, wt.BOOL, wt.BOOL, wt.LPCWSTR)
         kernel.CreateEventW.restype = wt.HANDLE
@@ -144,3 +151,4 @@ if __name__ == "__main__":
     except Exception:
         # pythonw has no terminal. Show a startup error even before the main window exists.
         ct.windll.user32.MessageBoxW(None, traceback.format_exc(), "灵言启动失败", 0x10)
+        sys.exit(1)

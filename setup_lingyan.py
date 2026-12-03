@@ -1,5 +1,6 @@
 """Verify and provision speech dependencies for the current Windows user."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -10,12 +11,20 @@ import tarfile
 import tempfile
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parent
 INSTALLER = "Whisper_1.8.2_x64-setup.exe"
 INSTALLER_URL = "https://github.com/sypsyp97/light-whisper/releases/download/v1.8.2/" + INSTALLER
 INSTALLER_SHA = "4abfb7654e098ce37b6f10c3d18c80ed61da2848f997740ae08432d9c59bff97"
+OLLAMA_URL = "https://github.com/ollama/ollama/releases/download/v0.40.19/ollama-windows-amd64.zip"
+OLLAMA_SHA = "0114b9f103d783b96f14390cf7f11d0fa360040b3ee9941f370fdee503cca308"
+OLLAMA_RUNTIME = Path("runtime/ollama")
+OLLAMA_MODELS = Path("models/ollama")
+REGISTRY = "https://registry.ollama.ai/v2/library/qwen3"
+COMMAND_MODEL = ROOT / "assets" / "qwen3-4b.manifest.json"
+COMMAND_MANIFEST = OLLAMA_MODELS / "manifests/registry.ollama.ai/library/qwen3/4b"
 ZIP_MSI = "7z2606-x64.msi"
 ZIP_URL = "https://github.com/ip7z/7zip/releases/download/26.06/" + ZIP_MSI
 ZIP_SHA = "6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f"
@@ -174,10 +183,47 @@ def install_engine(data, progress, cancel, log):
     msi.unlink(missing_ok=True)
 
 
+def command_blobs():
+    manifest = json.loads(COMMAND_MODEL.read_bytes())
+    for item in (manifest["config"], *manifest["layers"]):
+        algorithm, digest = item["digest"].split(":")
+        if algorithm != "sha256" or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("Qwen3 模型清单包含无效的校验值。")
+        yield item["digest"], digest
+
+
+def install_command_model(data, progress, cancel):
+    destination = data / OLLAMA_RUNTIME
+    if not (destination / "ollama.exe").is_file():
+        archive = data / "cache" / "downloads" / "ollama-windows-amd64.zip"
+        download(OLLAMA_URL, archive, OLLAMA_SHA, "Ollama 指令运行时", progress, cancel)
+        progress("正在解包 Ollama", 0, 0)
+        destination.parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
+            folder = Path(temporary) / "unpacked"
+            with zipfile.ZipFile(archive) as zipped:
+                for member in zipped.infolist():
+                    check_cancel(cancel)
+                    zipped.extract(member, folder)
+            launcher, = folder.rglob("ollama.exe")
+            launcher.parent.rename(destination)
+        archive.unlink(missing_ok=True)
+    for key, digest in command_blobs():
+        blob = data / OLLAMA_MODELS / "blobs" / key.replace(":", "-")
+        download(f"{REGISTRY}/blobs/{key}", blob, digest, "Qwen3 4B 指令模型", progress, cancel)
+    manifest = data / COMMAND_MANIFEST
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_bytes(COMMAND_MODEL.read_bytes())
+
+
 def ready(data):
     return ((data / ".speech-ready").is_file() and (package_path(data) / ".ready").is_file()
             and (data / ENGINE / "engine.exe").is_file() and (data / HUB / "refs" / "main").is_file()
-            and all((data / path).is_file() for _, _, path, _ in DOWNLOADS))
+            and all((data / path).is_file() for _, _, path, _ in DOWNLOADS)
+            and (data / OLLAMA_RUNTIME / "ollama.exe").is_file()
+            and (data / COMMAND_MANIFEST).is_file()
+            and all((data / OLLAMA_MODELS / "blobs" / key.replace(":", "-")).is_file()
+                    for key, _ in command_blobs()))
 
 
 def provision(data, progress, cancel):
@@ -192,4 +238,5 @@ def provision(data, progress, cancel):
     refs = data / HUB / "refs"
     refs.mkdir(exist_ok=True)
     (refs / "main").write_text(GGUF_REV, encoding="ascii")
+    install_command_model(data, progress, cancel)
     (data / ".speech-ready").touch()
